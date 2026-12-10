@@ -10,81 +10,50 @@ with open(KB_PATH, "r", encoding="utf-8") as f:
 
 
 def recalculate_and_balance_hours(course_dict: Dict[str, Any], target_total_hours: int) -> Dict[str, Any]:
-    """
-    ДЕТЕРМИНИРОВАННЫЙ БАЛАНСИРОВЩИК ЧАСОВ (0% ошибок в арифметике!).
-    1. Фиксирует часы на Итоговую аттестацию (ia_hours).
-    2. Пропорционально масштабирует часы тем под (target_total_hours - ia_hours).
-    3. Выравнивает округление до часа через СРС последней темы.
-    4. Строго пересчитывает суммы модулей снизу вверх (Topic -> Module -> Course).
-    """
-    tpl = course_dict.get("template_type", "dpp_pk")
-    ia_hours = course_dict.get("ia_hours", 2 if tpl == "dpp_pk" else 6)
-    if target_total_hours <= 24 and ia_hours > 4:
-        ia_hours = 4
-    course_dict["ia_hours"] = ia_hours
+    """Распределяет учебные часы пропорционально, сохраняя точную сумму."""
+    template = course_dict.get("template_type", "dpp_pk")
+    default_ia_hours = 2 if template == "dpp_pk" else 6
+    ia_hours = int(course_dict.get("ia_hours", default_ia_hours))
+    course_dict["ia_hours"] = min(max(0, ia_hours), target_total_hours - 1)
     course_dict["total_hours"] = target_total_hours
+    study_hours = target_total_hours - course_dict["ia_hours"]
 
-    study_hours_budget = max(4, target_total_hours - ia_hours)
-
+    fields = ("lecture_hours", "practice_hours", "lab_hours", "srs_hours")
     modules = course_dict.get("modules", [])
-    all_topics = []
-    for m in modules:
-        for t in m.get("topics", []):
-            t_sum = int(t.get("lecture_hours", 0)) + int(t.get("practice_hours", 0)) + int(t.get("lab_hours", 0)) + int(t.get("srs_hours", 0))
-            if t_sum <= 0:
-                t["srs_hours"] = 4
-                t_sum = 4
-            t["total_hours"] = t_sum
-            all_topics.append(t)
-
-    if not all_topics:
+    topics = [topic for module in modules for topic in module.get("topics", [])]
+    if not topics:
         return course_dict
 
-    current_study_sum = sum(t["total_hours"] for t in all_topics)
+    cells = [
+        (topic, field, max(0, int(topic.get(field, 0))))
+        for topic in topics
+        for field in fields
+    ]
+    total_weight = sum(weight for _, _, weight in cells)
+    if not total_weight:
+        cells = [(topic, field, int(field == "srs_hours")) for topic, field, _ in cells]
+        total_weight = len(topics)
 
-    # Масштабируем каждую тему под целевой бюджет часов
-    if current_study_sum != study_hours_budget and current_study_sum > 0:
-        ratio = study_hours_budget / current_study_sum
-        for t in all_topics:
-            t["lecture_hours"] = max(0, round(int(t.get("lecture_hours", 0)) * ratio))
-            t["practice_hours"] = max(0, round(int(t.get("practice_hours", 0)) * ratio))
-            t["lab_hours"] = max(0, round(int(t.get("lab_hours", 0)) * ratio))
-            t["srs_hours"] = max(1, round(int(t.get("srs_hours", 0)) * ratio))
-            t["total_hours"] = t["lecture_hours"] + t["practice_hours"] + t["lab_hours"] + t["srs_hours"]
+    assigned = 0
+    remainders = []
+    for topic, field, weight in cells:
+        hours, remainder = divmod(weight * study_hours, total_weight)
+        topic[field] = hours
+        assigned += hours
+        remainders.append((remainder, topic, field))
 
-    # Точная компенсация погрешности округления (до 1 часа)
-    new_study_sum = sum(t["total_hours"] for t in all_topics)
-    diff = study_hours_budget - new_study_sum
-    if diff != 0:
-        # Корректируем часы в последних темах
-        idx = len(all_topics) - 1
-        while diff != 0 and idx >= 0:
-            t = all_topics[idx]
-            if diff > 0:
-                t["srs_hours"] += diff
-                t["total_hours"] += diff
-                diff = 0
-            else:
-                # Нужно уменьшить часы
-                can_reduce_srs = max(0, t["srs_hours"] - 1)
-                reduce_amt = min(abs(diff), can_reduce_srs)
-                t["srs_hours"] -= reduce_amt
-                t["total_hours"] -= reduce_amt
-                diff += reduce_amt
-                if diff < 0 and t["practice_hours"] > 0:
-                    red_pr = min(abs(diff), t["practice_hours"])
-                    t["practice_hours"] -= red_pr
-                    t["total_hours"] -= red_pr
-                    diff += red_pr
-            idx -= 1
+    # Целые часы, оставшиеся после округления вниз, получают наибольшие остатки.
+    remaining = study_hours - assigned
+    if remaining:
+        remainders.sort(key=lambda cell: cell[0], reverse=True)
+        for _, topic, field in remainders[:remaining]:
+            topic[field] += 1
 
-    # Строгий пересчет итогов по каждому модулю снизу вверх
-    for m in modules:
-        m["lecture_hours"] = sum(int(t["lecture_hours"]) for t in m.get("topics", []))
-        m["practice_hours"] = sum(int(t["practice_hours"]) for t in m.get("topics", []))
-        m["lab_hours"] = sum(int(t["lab_hours"]) for t in m.get("topics", []))
-        m["srs_hours"] = sum(int(t["srs_hours"]) for t in m.get("topics", []))
-        m["total_hours"] = m["lecture_hours"] + m["practice_hours"] + m["lab_hours"] + m["srs_hours"]
+    for topic in topics:
+        topic["total_hours"] = sum(topic[field] for field in fields)
+    for module in modules:
+        for field in (*fields, "total_hours"):
+            module[field] = sum(topic[field] for topic in module.get("topics", []))
 
     course_dict["duration_days"] = max(5, round(target_total_hours / 4))
     return course_dict
